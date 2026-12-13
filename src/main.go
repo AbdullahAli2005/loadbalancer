@@ -2,10 +2,13 @@ package main
 
 import (
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httputil"
 	"net/url"
 	"os"
+	"sync"
+	"time"
 )
 
 type Server interface {
@@ -16,6 +19,7 @@ type Server interface {
 
 type simpleServer struct {
 	addr  string
+	host  string
 	proxy *httputil.ReverseProxy
 }
 
@@ -23,15 +27,33 @@ func newsimpleServer(addr string) *simpleServer {
 	serverUrl, err := url.Parse(addr)
 	handleErr(err)
 
+	host := serverUrl.Host
+	if serverUrl.Port() == "" {
+		if serverUrl.Scheme == "https" {
+			host = net.JoinHostPort(serverUrl.Hostname(), "443")
+		} else {
+			host = net.JoinHostPort(serverUrl.Hostname(), "80")
+		}
+	}
+
+	proxy := httputil.NewSingleHostReverseProxy(serverUrl)
+	director := proxy.Director
+	proxy.Director = func(r *http.Request) {
+		director(r)
+		r.Host = serverUrl.Host // send the upstream's Host header, not localhost:8080
+	}
+
 	return &simpleServer{
 		addr:  addr,
-		proxy: httputil.NewSingleHostReverseProxy(serverUrl),
+		host:  host,
+		proxy: proxy,
 	}
 }
 
 type LoadBalancer struct {
 	port            string
 	roundRobinCount int
+	mu              sync.Mutex
 	servers         []Server
 }
 
@@ -55,6 +77,11 @@ func (s *simpleServer) Address() string {
 }
 
 func (s *simpleServer) isAlive() bool {
+	conn, err := net.DialTimeout("tcp", s.host, 500*time.Millisecond)
+	if err != nil {
+		return false
+	}
+	conn.Close()
 	return true
 }
 
@@ -62,27 +89,36 @@ func (s *simpleServer) Serve(rw http.ResponseWriter, req *http.Request) {
 	s.proxy.ServeHTTP(rw, req)
 }
 
+// getNextAvailableServer returns the next alive server in round-robin order,
+// or nil if every server is down.
 func (lb *LoadBalancer) getNextAvailableServer() Server {
-	server := lb.servers[lb.roundRobinCount%len(lb.servers)]
-	for !server.isAlive() {
+	for range lb.servers {
+		lb.mu.Lock()
+		server := lb.servers[lb.roundRobinCount%len(lb.servers)]
 		lb.roundRobinCount++
-		server = lb.servers[lb.roundRobinCount%len(lb.servers)]
+		lb.mu.Unlock()
+		if server.isAlive() {
+			return server
+		}
 	}
-	lb.roundRobinCount++
-	return server
+	return nil
 }
 
 func (lb *LoadBalancer) getServeProxy(rw http.ResponseWriter, req *http.Request) {
 	targetServer := lb.getNextAvailableServer()
+	if targetServer == nil {
+		http.Error(rw, "no available servers", http.StatusServiceUnavailable)
+		return
+	}
 	fmt.Printf("Forwarding request to address: %q\n", targetServer.Address())
 	targetServer.Serve(rw, req)
 }
 
 func main() {
 	servers := []Server{
-		newsimpleServer("http://localhost:8081"),
-		newsimpleServer("http://localhost:8082"),
-		newsimpleServer("http://localhost:8083"),
+		newsimpleServer("https://www.facebook.com"),
+		newsimpleServer("https://www.google.com"),
+		newsimpleServer("https://www.youtube.com"),
 	}
 	lb := newLoadBalancer("8080", servers)
 	handleRedirect := func(rw http.ResponseWriter, req *http.Request) {
@@ -90,5 +126,5 @@ func main() {
 	}
 	http.HandleFunc("/", handleRedirect)
 	fmt.Printf("Load Balancer started at :%s\n", lb.port)
-	http.ListenAndServe(":"+lb.port, nil)
+	handleErr(http.ListenAndServe(":"+lb.port, nil))
 }
