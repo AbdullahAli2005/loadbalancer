@@ -50,8 +50,45 @@ func handleErr(err error) {
 	}
 }
 
-func (lb *LoadBalancer) getNextAvailableServer() Server {
-	return {}
+func (s *simpleServer) Address() string {
+	return s.addr
 }
 
-func (lb *LoadBalancer) getServeProxy(rw http.ResponseWriter, req *http.Request) {}
+func (s *simpleServer) isAlive() bool {
+	return true
+}
+
+func (s *simpleServer) Serve(rw http.ResponseWriter, req *http.Request) {
+	s.proxy.ServeHTTP(rw, req)
+}
+
+func (lb *LoadBalancer) getNextAvailableServer() Server {
+	server := lb.servers[lb.roundRobinCount%len(lb.servers)]
+	for !server.isAlive() {
+		lb.roundRobinCount++
+		server = lb.servers[lb.roundRobinCount%len(lb.servers)]
+	}
+	lb.roundRobinCount++
+	return server
+}
+
+func (lb *LoadBalancer) getServeProxy(rw http.ResponseWriter, req *http.Request) {
+	targetServer := lb.getNextAvailableServer()
+	fmt.Printf("Forwarding request to address: %q\n", targetServer.Address())
+	targetServer.Serve(rw, req)
+}
+
+func main() {
+	servers := []Server{
+		newsimpleServer("http://localhost:8081"),
+		newsimpleServer("http://localhost:8082"),
+		newsimpleServer("http://localhost:8083"),
+	}
+	lb := newLoadBalancer("8080", servers)
+	handleRedirect := func(rw http.ResponseWriter, req *http.Request) {
+		lb.getServeProxy(rw, req)
+	}
+	http.HandleFunc("/", handleRedirect)
+	fmt.Printf("Load Balancer started at :%s\n", lb.port)
+	http.ListenAndServe(":"+lb.port, nil)
+}
